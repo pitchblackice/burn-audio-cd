@@ -1,0 +1,67 @@
+# burn-audio-cd
+
+Burn a CUE sheet (BIN/WAV/FLAC/MP3 sides) to a Red Book audio CD that plays
+in standalone CD players.
+
+## Why this exists
+
+A raw `.bin` is headerless, so nothing in the file says "44.1 kHz, 16-bit,
+stereo, little-endian." `cdrecord` assumes *big-endian* for headerless audio
+input, while rippers like riptape write *little-endian* — burn the `.bin`
+directly and every sample comes out byte-swapped, which sounds like loud
+digital static.
+
+This script splits each side into per-track WAV files first. A WAV header
+states the rate, width, channel count, and byte order explicitly, so no tool
+downstream has to guess.
+
+## Requirements
+
+- `bash`, `awk`, `dd` (standard on any Linux system)
+- [`ffmpeg`/`ffprobe`](https://ffmpeg.org/) for audio conversion
+- `cdrecord` or `wodim` for burning (`apt install wodim`)
+
+## Usage
+
+```sh
+./burn-audio-cd.sh [options] <album.cue>
+```
+
+```
+Options:
+  -d DEVICE   Burner device            (default: /dev/sr0)
+  -s SPEED    Write speed              (default: 8 -- low speed reads back
+                                        more reliably in old players)
+  -o DIR      Write WAVs to DIR and keep them (implies -k)
+  -n          Convert only, do not burn (implies -k). Use this to audition
+              the WAVs before spending a disc.
+  -B          Blank a CD-RW before writing
+  -k          Keep the temporary WAVs and print their location
+  -y          Do not ask for confirmation before burning
+  -h          Show this help
+```
+
+### Example
+
+```sh
+./burn-audio-cd.sh -d /dev/sr0 -s 4 -y ripped/album.cue
+```
+
+## Notes
+
+- Converts every `AUDIO` track in the cue to CD-DA WAV (44.1 kHz / 16-bit /
+  stereo), burns them disc-at-once as an audio CD, then removes the
+  temporary WAVs.
+- Burns in DAO/SAO mode, so tracks are gapless and the disc is finalized.
+- Data tracks (`MODE1`/`MODE2`) in a mixed-mode cue are skipped, not burned.
+- If the cue has `PERFORMER`/`TITLE`/`SONGWRITER`/`COMPOSER`/`ARRANGER`/
+  `MESSAGE` lines (album- and/or track-level), or an album `CATALOG`
+  (UPC/EAN) or per-track `ISRC` code, that data is burned to the disc as
+  CD-TEXT (`CATALOG` and `ISRC` are written to the Q sub-channel regardless
+  of CD-TEXT support). Needs a CD-TEXT capable burner and drive to read the
+  rest back; discs still play fine without either.
+- Use CD-R, not CD-RW — many standalone players cannot read CD-RW.
+
+## License
+
+MIT

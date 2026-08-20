@@ -1,0 +1,6 @@
+*.wav
+*.bin
+*.cue
+*.iso
+*.log
+.DS_Store
