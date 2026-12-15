@@ -29,7 +29,9 @@ downstream has to guess.
 
 ```
 Options:
-  -d DEVICE   Burner device            (default: /dev/sr0)
+  -d DEVICE   Burner device            (default: auto -- every optical drive
+                                        is checked and the one holding a
+                                        blank CD-R/CD-RW is used)
   -s SPEED    Write speed              (default: 8 -- low speed reads back
                                         more reliably in old players)
   -o DIR      Write WAVs to DIR and keep them (implies -k)
@@ -60,6 +62,11 @@ Options:
   CD-TEXT (`CATALOG` and `ISRC` are written to the Q sub-channel regardless
   of CD-TEXT support). Needs a CD-TEXT capable burner and drive to read the
   rest back; discs still play fine without either.
+- Before converting, every optical drive (`/dev/sr*`) is listed with the disc
+  it holds, read from udev's `ID_CDROM_MEDIA_*` properties. The burn is
+  refused unless the chosen drive holds a blank CD-R or CD-RW (or, with `-B`,
+  any CD-RW). The disc is checked again just before writing, in case it was
+  swapped during conversion.
 - Use CD-R, not CD-RW — many standalone players cannot read CD-RW.
 
 ## License

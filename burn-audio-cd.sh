@@ -16,7 +16,7 @@
 #
 set -euo pipefail
 
-DEVICE="/dev/sr0"
+DEVICE=""          # empty: pick the drive holding a blank CD automatically
 SPEED=8
 NO_BURN=0
 KEEP=0
@@ -34,7 +34,9 @@ Converts every AUDIO track in the cue to CD-DA WAV (44.1 kHz / 16-bit / stereo),
 burns them disc-at-once as an audio CD, then removes the temporary WAVs.
 
 Options:
-  -d DEVICE   Burner device            (default: /dev/sr0)
+  -d DEVICE   Burner device            (default: auto -- every optical drive
+                                        is checked and the one holding a
+                                        blank CD-R/CD-RW is used)
   -s SPEED    Write speed              (default: 8 -- low speed reads back
                                         more reliably in old players)
   -o DIR      Write WAVs to DIR and keep them (implies -k)
@@ -54,6 +56,10 @@ Notes:
     (CATALOG and ISRC are written to the Q sub-channel regardless of
     CD-TEXT support). Needs a CD-TEXT capable burner and drive to read the
     rest back; discs still play fine without either.
+  * Before converting, every optical drive is listed with the disc it holds,
+    and the burn is refused unless the chosen drive holds a blank CD-R or
+    CD-RW (or, with -B, any CD-RW). The disc is checked again just before
+    writing, in case it was swapped during conversion.
   * Use CD-R, not CD-RW -- many standalone players cannot read CD-RW.
 EOF
 }
@@ -102,6 +108,114 @@ if (( ! NO_BURN )); then
         command -v "$b" >/dev/null && { BURNER=$b; break; }
     done
     [[ -n $BURNER ]] || die "need cdrecord or wodim to burn (apt install wodim)"
+fi
+
+# ------------------------------------------------------------ find a drive --
+# udev's cdrom_id probes every optical drive and the disc in it whenever media
+# changes, and publishes the result as ID_CDROM_* properties. Reading those
+# needs no root and does not spin the drive up the way cdrecord -minfo would.
+list_drives() {
+    local s
+    for s in /sys/class/block/sr*; do
+        [[ -e $s ]] && printf '/dev/%s\n' "${s##*/}"
+    done
+}
+
+prop() { sed -n "s/^$2=//p" <<<"$1"; }
+
+drive_model() {
+    local sys="/sys/class/block/$(basename -- "$(readlink -f -- "$1")")/device"
+    local v="" m=""
+    [[ -r $sys/vendor ]] && v=$(<"$sys/vendor")
+    [[ -r $sys/model  ]] && m=$(<"$sys/model")
+    v="$v $m"
+    printf '%s' "$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]]\{2,\}/ /g' <<<"$v")"
+}
+
+# Print a short description of the disc in drive $1; succeed only if this burn
+# can go onto it: a blank CD-R/CD-RW, or any CD-RW when -B will erase it first.
+check_media() {
+    local dev=$1 props state kind
+    props=$(udevadm info --query=property --name="$dev" 2>/dev/null) \
+        || { printf 'no udev information'; return 1; }
+    [[ $(prop "$props" ID_CDROM_CD_R) == 1 ]] \
+        || { printf 'drive cannot write CDs'; return 1; }
+    [[ $(prop "$props" ID_CDROM_MEDIA) == 1 ]] \
+        || { printf 'no disc'; return 1; }
+
+    if   [[ $(prop "$props" ID_CDROM_MEDIA_CD_R)  == 1 ]]; then kind=CD-R
+    elif [[ $(prop "$props" ID_CDROM_MEDIA_CD_RW) == 1 ]]; then kind=CD-RW
+    elif [[ $(prop "$props" ID_CDROM_MEDIA_CD)    == 1 ]]; then kind="pressed CD"
+    elif grep -q '^ID_CDROM_MEDIA_DVD' <<<"$props";        then kind=DVD
+    elif grep -q '^ID_CDROM_MEDIA_BD'  <<<"$props";        then kind=Blu-ray
+    else kind="unknown disc"
+    fi
+    # Pressed CDs report no state at all; treat that as written.
+    state=$(prop "$props" ID_CDROM_MEDIA_STATE)
+    state=${state:-complete}
+
+    case $kind:$state in
+        CD-R:blank|CD-RW:blank)
+            printf 'blank %s' "$kind"; return 0 ;;
+        CD-RW:*)
+            if (( BLANK )); then
+                printf '%s (%s) -- will be erased by -B' "$kind" "$state"; return 0
+            fi
+            printf '%s, %s -- not blank (use -B to erase it)' "$kind" "$state"; return 1 ;;
+        DVD:blank|Blu-ray:blank)
+            printf 'blank %s -- audio CDs need CD-R media' "$kind"; return 1 ;;
+        *)
+            printf '%s, %s -- not blank' "$kind" "$state"; return 1 ;;
+    esac
+}
+
+# List every drive and its disc, then settle DEVICE on one holding usable media.
+select_drive() {
+    local drives=() usable=() d desc mark
+    if ! command -v udevadm >/dev/null; then
+        warn "udevadm not found -- cannot check drives for a blank disc"
+        DEVICE=${DEVICE:-/dev/sr0}
+        return 0
+    fi
+    # Let udev finish probing a disc that was only just inserted.
+    udevadm settle --timeout=10 2>/dev/null || true
+
+    mapfile -t drives < <(list_drives)
+    (( ${#drives[@]} > 0 )) || die "no optical drives found (no /dev/sr* devices)"
+
+    log "Found ${#drives[@]} optical drive(s):"
+    for d in "${drives[@]}"; do
+        if desc=$(check_media "$d"); then
+            usable+=("$d"); mark='*'
+        else
+            mark=' '
+        fi
+        printf '  %s %-9s %-32s %s\n' "$mark" "$d" "$(drive_model "$d")" "$desc"
+    done
+
+    if [[ -n $DEVICE ]]; then
+        [[ -e $DEVICE ]] || die "no such device: $DEVICE"
+        if ! desc=$(check_media "$DEVICE"); then
+            if (( ${#usable[@]} )); then
+                die "$DEVICE cannot take this burn ($desc); try -d ${usable[0]}"
+            fi
+            die "$DEVICE cannot take this burn ($desc) -- insert a blank CD-R"
+        fi
+        log "Using $DEVICE: $desc"
+        return 0
+    fi
+
+    case ${#usable[@]} in
+        0) die "no drive holds a blank CD-R -- insert one and run again (or -d to pick a drive)" ;;
+        1) DEVICE=${usable[0]} ;;
+        *) DEVICE=${usable[0]}
+           warn "${#usable[@]} drives hold usable discs; using $DEVICE (-d picks another)" ;;
+    esac
+    log "Using $DEVICE: $(check_media "$DEVICE")"
+}
+
+if (( ! NO_BURN )); then
+    select_drive
 fi
 
 # ---------------------------------------------------------------- parse cue --
@@ -432,6 +546,12 @@ if (( ! ASSUME_YES )); then
         read -r -p "Proceed? [y/N] " reply || reply=""
     fi
     [[ $reply == [yY]* ]] || { log "Aborted; nothing was written. (-y skips this prompt.)"; exit 0; }
+fi
+
+# The conversion can take a while; make sure nobody swapped the disc meanwhile.
+if command -v udevadm >/dev/null; then
+    udevadm settle --timeout=10 2>/dev/null || true
+    desc=$(check_media "$DEVICE") || die "$DEVICE no longer holds a usable disc ($desc); nothing was written"
 fi
 
 if (( BLANK )); then
