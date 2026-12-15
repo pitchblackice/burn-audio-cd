@@ -559,6 +559,20 @@ if (( BLANK )); then
     "$BURNER" -v dev="$DEVICE" blank=fast || die "blanking failed"
 fi
 
+# wodim mlockall()s itself, then mmaps its FIFO (fs=, default from
+# CDR_FIFOSIZE in /etc/wodim.conf -- Debian/Ubuntu ship 12m). As a normal user
+# RLIMIT_MEMLOCK is usually 8 MiB, so that mmap fails with EAGAIN before any
+# write starts. Size the FIFO to half the limit (code, libs and stack get
+# locked too), clamped to 1..8 MiB; an unlimited limit keeps wodim's default.
+FS_ARG=()
+memlock=$(ulimit -l 2>/dev/null || echo unlimited)
+if [[ $memlock =~ ^[0-9]+$ ]]; then
+    fs_k=$(( memlock / 2 ))
+    (( fs_k > 8192 )) && fs_k=8192
+    (( fs_k < 1024 )) && fs_k=1024
+    FS_ARG=(fs="${fs_k}k")
+fi
+
 log "Burning (disc-at-once) ..."
 # -dao      single pass: gapless tracks and a finalized, player-readable TOC
 # -audio    write CD-DA tracks rather than a data track
@@ -567,15 +581,15 @@ log "Burning (disc-at-once) ..."
 if (( HAVE_TEXT )); then
     # -text + cuefile= reads PERFORMER/TITLE straight from the cue we just wrote.
     # A cuefile= burn takes no track-file arguments, so the WAV list is dropped.
-    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" -dao -audio -pad -text -eject cuefile="$TEXTCUE"; then
+    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" "${FS_ARG[@]}" -dao -audio -pad -text -eject cuefile="$TEXTCUE"; then
         KEEP=1
-        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED -dao -audio -pad -text -eject cuefile=$TEXTCUE"
+        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED ${FS_ARG[*]} -dao -audio -pad -text -eject cuefile=$TEXTCUE"
     fi
 else
-    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" -dao -audio -pad -eject "${WAVS[@]}"; then
+    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" "${FS_ARG[@]}" -dao -audio -pad -eject "${WAVS[@]}"; then
         # Hold on to the converted WAVs so a retry does not repeat the conversion.
         KEEP=1
-        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED -dao -audio -pad -eject $WORK/track*.wav"
+        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED ${FS_ARG[*]} -dao -audio -pad -eject $WORK/track*.wav"
     fi
 fi
 
