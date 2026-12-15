@@ -102,12 +102,8 @@ CUEDIR=$(cd -- "$(dirname -- "$CUE")" && pwd)
 
 command -v ffmpeg  >/dev/null || die "ffmpeg is required"
 command -v ffprobe >/dev/null || die "ffprobe is required (ships with ffmpeg)"
-BURNER=""
 if (( ! NO_BURN )); then
-    for b in cdrecord wodim; do
-        command -v "$b" >/dev/null && { BURNER=$b; break; }
-    done
-    [[ -n $BURNER ]] || die "need cdrecord or wodim to burn (apt install wodim)"
+    command -v cdrdao >/dev/null || die "need cdrdao to burn (apt install cdrdao)"
 fi
 
 # ------------------------------------------------------------ find a drive --
@@ -352,6 +348,7 @@ frames_to_hms() {
 # a cue turns out to hold no audio tracks at all.
 P_SRC=(); P_RAW=(); P_START=(); P_LEN=(); P_NUM=(); P_TITLE=(); P_PERF=()
 P_ISRC=(); P_SONGWRITER=(); P_COMPOSER=(); P_ARRANGER=(); P_MESSAGE=()
+P_FRAMES=()
 total_frames=0
 skipped_data=0
 
@@ -454,10 +451,11 @@ for ((k = 0; k < count; k++)); do
     [[ $rate == 44100 && $ch == 2 && $fmt == s16 ]] \
         || die "track ${P_NUM[k]} came out as ${rate}Hz/${ch}ch/${fmt}, not 44100/2/s16"
 
-    # 44100 samples/sec over 75 frames/sec = 588 samples per CD sector.
-    frames=$(( samples / 588 ))
+    # 44100 samples/sec over 75 frames/sec = 588 samples per CD sector. A
+    # partial last sector is padded with silence on the disc, so round up.
+    frames=$(( (samples + 587) / 588 ))
     total_frames=$((total_frames + frames))
-    WAVS+=("$out")
+    WAVS+=("$out"); P_FRAMES+=("$frames")
     title_suffix=""
     [[ -n ${P_TITLE[k]} ]] && title_suffix=" -- ${P_TITLE[k]}"
     printf '    %02d  %8s  %s%s\n' "$((k + 1))" "$(frames_to_hms "$frames")" \
@@ -467,50 +465,94 @@ done
 log "Total running time: $(frames_to_hms "$total_frames") in $count track(s)"
 (( skipped_data == 0 )) || warn "$skipped_data data track(s) were skipped; track numbers on the disc will not match the cue"
 
-# -------------------------------------------------------------- cd-text cue --
-# cdrecord/wodim can pull CD-TEXT (album performer/title, track titles) straight
-# out of a CDRWIN cue sheet via cuefile=/-text -- no separate .inf files needed,
-# and unlike .inf files this is documented behavior. Write a fresh cue pointing
-# at the converted WAVs (sequential track numbers, since data tracks were
-# dropped) and carry over whatever PERFORMER/TITLE the source cue had.
-cue_strip() { printf '%s' "${1//\"/}"; }
+# ---------------------------------------------------------------- toc file --
+# cdrdao burns from its own TOC format: one FILE per track (no joining), plus
+# optional CD_TEXT blocks, ISRC codes and an album CATALOG. Track numbers are
+# sequential because data tracks were dropped.
+toc_str() {   # quote a value for a TOC string: drop ", escape backslashes
+    local s=${1//\"/}
+    printf '"%s"' "${s//\\/\\\\}"
+}
 
-HAVE_TEXT=0
-[[ -n $ALBUM_TITLE || -n $ALBUM_PERFORMER || -n $ALBUM_SONGWRITER \
-   || -n $ALBUM_COMPOSER || -n $ALBUM_ARRANGER || -n $ALBUM_MESSAGE \
-   || -n $ALBUM_CATALOG ]] && HAVE_TEXT=1
-for ((k = 0; k < count; k++)); do
-    [[ -n ${P_TITLE[k]} || -n ${P_PERF[k]} || -n ${P_ISRC[k]} || -n ${P_SONGWRITER[k]} \
-       || -n ${P_COMPOSER[k]} || -n ${P_ARRANGER[k]} || -n ${P_MESSAGE[k]} ]] && HAVE_TEXT=1
+# Which CD-TEXT fields are used anywhere? A field that appears at all is
+# written for the album and for every track (empty where missing): CD-TEXT
+# readers expect each pack type to cover the whole disc.
+TEXT_FIELDS=()
+for f in TITLE PERFORMER SONGWRITER COMPOSER ARRANGER MESSAGE; do
+    case $f in
+        TITLE)      a=$ALBUM_TITLE;      ref='P_TITLE' ;;
+        PERFORMER)  a=$ALBUM_PERFORMER;  ref='P_PERF' ;;
+        SONGWRITER) a=$ALBUM_SONGWRITER; ref='P_SONGWRITER' ;;
+        COMPOSER)   a=$ALBUM_COMPOSER;   ref='P_COMPOSER' ;;
+        ARRANGER)   a=$ALBUM_ARRANGER;   ref='P_ARRANGER' ;;
+        MESSAGE)    a=$ALBUM_MESSAGE;    ref='P_MESSAGE' ;;
+    esac
+    used=0; [[ -n $a ]] && used=1
+    declare -n arr=$ref
+    for ((k = 0; k < count; k++)); do [[ -n ${arr[k]} ]] && used=1; done
+    unset -n arr
+    (( used )) && TEXT_FIELDS+=("$f")
 done
 
-TEXTCUE="$WORK/burn.cue"
-if (( HAVE_TEXT )); then
-    {
-        # CATALOG (the album's UPC/EAN) and ISRC are bare codes -- never
-        # quoted in a cue sheet.
-        [[ -n $ALBUM_CATALOG    ]] && printf 'CATALOG %s\n'      "$ALBUM_CATALOG"
-        [[ -n $ALBUM_PERFORMER  ]] && printf 'PERFORMER "%s"\n'  "$(cue_strip "$ALBUM_PERFORMER")"
-        [[ -n $ALBUM_TITLE      ]] && printf 'TITLE "%s"\n'      "$(cue_strip "$ALBUM_TITLE")"
-        [[ -n $ALBUM_SONGWRITER ]] && printf 'SONGWRITER "%s"\n' "$(cue_strip "$ALBUM_SONGWRITER")"
-        [[ -n $ALBUM_COMPOSER   ]] && printf 'COMPOSER "%s"\n'   "$(cue_strip "$ALBUM_COMPOSER")"
-        [[ -n $ALBUM_ARRANGER   ]] && printf 'ARRANGER "%s"\n'   "$(cue_strip "$ALBUM_ARRANGER")"
-        [[ -n $ALBUM_MESSAGE    ]] && printf 'MESSAGE "%s"\n'    "$(cue_strip "$ALBUM_MESSAGE")"
-        for ((k = 0; k < count; k++)); do
-            printf 'FILE "%s" WAVE\n' "$(basename -- "${WAVS[k]}")"
-            printf '  TRACK %02d AUDIO\n' "$((k + 1))"
-            [[ -n ${P_TITLE[k]}      ]] && printf '    TITLE "%s"\n'      "$(cue_strip "${P_TITLE[k]}")"
-            [[ -n ${P_PERF[k]}       ]] && printf '    PERFORMER "%s"\n'  "$(cue_strip "${P_PERF[k]}")"
-            [[ -n ${P_SONGWRITER[k]} ]] && printf '    SONGWRITER "%s"\n' "$(cue_strip "${P_SONGWRITER[k]}")"
-            [[ -n ${P_COMPOSER[k]}   ]] && printf '    COMPOSER "%s"\n'   "$(cue_strip "${P_COMPOSER[k]}")"
-            [[ -n ${P_ARRANGER[k]}   ]] && printf '    ARRANGER "%s"\n'   "$(cue_strip "${P_ARRANGER[k]}")"
-            [[ -n ${P_MESSAGE[k]}    ]] && printf '    MESSAGE "%s"\n'    "$(cue_strip "${P_MESSAGE[k]}")"
-            [[ -n ${P_ISRC[k]}       ]] && printf '    ISRC %s\n'         "${P_ISRC[k]}"
-            printf '    INDEX 01 00:00:00\n'
+HAVE_CODES=0
+[[ -n $ALBUM_CATALOG ]] && HAVE_CODES=1
+for ((k = 0; k < count; k++)); do [[ -n ${P_ISRC[k]} ]] && HAVE_CODES=1; done
+
+# Value of CD-TEXT field $1 for the album (track index $2 empty) or a track.
+text_value() {
+    local f=$1 k=${2:-}
+    if [[ -z $k ]]; then
+        case $f in
+            TITLE) printf '%s' "$ALBUM_TITLE" ;;          PERFORMER) printf '%s' "$ALBUM_PERFORMER" ;;
+            SONGWRITER) printf '%s' "$ALBUM_SONGWRITER" ;; COMPOSER) printf '%s' "$ALBUM_COMPOSER" ;;
+            ARRANGER) printf '%s' "$ALBUM_ARRANGER" ;;     MESSAGE) printf '%s' "$ALBUM_MESSAGE" ;;
+        esac
+    else
+        case $f in
+            TITLE) printf '%s' "${P_TITLE[k]}" ;;           PERFORMER) printf '%s' "${P_PERF[k]}" ;;
+            SONGWRITER) printf '%s' "${P_SONGWRITER[k]}" ;; COMPOSER) printf '%s' "${P_COMPOSER[k]}" ;;
+            ARRANGER) printf '%s' "${P_ARRANGER[k]}" ;;     MESSAGE) printf '%s' "${P_MESSAGE[k]}" ;;
+        esac
+    fi
+}
+
+TOC="$WORK/burn.toc"
+{
+    printf 'CD_DA\n\n'
+    # CATALOG is the album's 13-digit UPC/EAN; it goes in the Q sub-channel.
+    [[ -n $ALBUM_CATALOG ]] && printf 'CATALOG "%s"\n\n' "$ALBUM_CATALOG"
+    if (( ${#TEXT_FIELDS[@]} )); then
+        printf 'CD_TEXT {\n  LANGUAGE_MAP { 0 : EN }\n  LANGUAGE 0 {\n'
+        for f in "${TEXT_FIELDS[@]}"; do
+            printf '    %s %s\n' "$f" "$(toc_str "$(text_value "$f")")"
         done
-    } > "$TEXTCUE"
-    log "CD-TEXT/ISRC/CATALOG found in cue sheet -- will write it to the disc"
+        printf '  }\n}\n\n'
+    fi
+    for ((k = 0; k < count; k++)); do
+        printf 'TRACK AUDIO\n'
+        [[ -n ${P_ISRC[k]} ]] && printf 'ISRC "%s"\n' "${P_ISRC[k]}"
+        if (( ${#TEXT_FIELDS[@]} )); then
+            printf 'CD_TEXT {\n  LANGUAGE 0 {\n'
+            for f in "${TEXT_FIELDS[@]}"; do
+                printf '    %s %s\n' "$f" "$(toc_str "$(text_value "$f" "$k")")"
+            done
+            printf '  }\n}\n'
+        fi
+        # FILE "<wav>" 0 -- whole file from its start. cdrdao reads the WAV
+        # header and pads a partial last sector with silence.
+        printf 'FILE %s 0\n\n' "$(toc_str "${WAVS[k]}")"
+    done
+} > "$TOC"
+
+# Parse the TOC now, so a malformed one fails before the confirmation prompt
+# rather than after the disc is committed.
+if command -v cdrdao >/dev/null; then
+    cdrdao show-toc "$TOC" >/dev/null 2>"$WORK/toc-check.log" \
+        || { KEEP=1; cat "$WORK/toc-check.log" >&2; die "cdrdao rejected the generated TOC: $TOC"; }
 fi
+
+(( ${#TEXT_FIELDS[@]} )) && log "CD-TEXT (${TEXT_FIELDS[*]}) found in cue sheet -- will write it to the disc"
+(( HAVE_CODES ))         && log "ISRC/CATALOG codes found in cue sheet -- will write them to the disc"
 
 # 80-minute media holds 360000 frames. Overburning past that needs a compliant
 # drive and blank, and standalone players often mistrack the tail.
@@ -556,41 +598,24 @@ fi
 
 if (( BLANK )); then
     log "Blanking disc ..."
-    "$BURNER" -v dev="$DEVICE" blank=fast || die "blanking failed"
-fi
-
-# wodim mlockall()s itself, then mmaps its FIFO (fs=, default from
-# CDR_FIFOSIZE in /etc/wodim.conf -- Debian/Ubuntu ship 12m). As a normal user
-# RLIMIT_MEMLOCK is usually 8 MiB, so that mmap fails with EAGAIN before any
-# write starts. Size the FIFO to half the limit (code, libs and stack get
-# locked too), clamped to 1..8 MiB; an unlimited limit keeps wodim's default.
-FS_ARG=()
-memlock=$(ulimit -l 2>/dev/null || echo unlimited)
-if [[ $memlock =~ ^[0-9]+$ ]]; then
-    fs_k=$(( memlock / 2 ))
-    (( fs_k > 8192 )) && fs_k=8192
-    (( fs_k < 1024 )) && fs_k=1024
-    FS_ARG=(fs="${fs_k}k")
+    cdrdao blank --device "$DEVICE" --blank-mode minimal || die "blanking failed"
 fi
 
 log "Burning (disc-at-once) ..."
-# -dao      single pass: gapless tracks and a finalized, player-readable TOC
-# -audio    write CD-DA tracks rather than a data track
-# -pad      pad the final track out to a whole sector
-# -eject    tray out on success, which also confirms the write completed
-if (( HAVE_TEXT )); then
-    # -text + cuefile= reads PERFORMER/TITLE straight from the cue we just wrote.
-    # A cuefile= burn takes no track-file arguments, so the WAV list is dropped.
-    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" "${FS_ARG[@]}" -dao -audio -pad -text -eject cuefile="$TEXTCUE"; then
-        KEEP=1
-        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED ${FS_ARG[*]} -dao -audio -pad -text -eject cuefile=$TEXTCUE"
-    fi
-else
-    if ! "$BURNER" -v dev="$DEVICE" speed="$SPEED" "${FS_ARG[@]}" -dao -audio -pad -eject "${WAVS[@]}"; then
-        # Hold on to the converted WAVs so a retry does not repeat the conversion.
-        KEEP=1
-        die "burn failed -- that disc is likely unusable; retry with: $BURNER -v dev=$DEVICE speed=$SPEED ${FS_ARG[*]} -dao -audio -pad -eject $WORK/track*.wav"
-    fi
+# cdrdao always writes disc-at-once: gapless tracks and a finalized,
+# player-readable TOC. It needs no locked memory (unlike wodim, whose
+# mlockall() fails under a normal user's 8 MiB RLIMIT_MEMLOCK) and asks the
+# drive for its write modes instead of guessing (wodim wrongly reports "Drive
+# does not support SAO recording" on some newer drives).
+# --eject   tray out on success, which also confirms the write completed
+# -n        skip cdrdao's 10-second "last chance to abort" pause; we asked above
+if ! cdrdao write --device "$DEVICE" --speed "$SPEED" --eject -n "$TOC"; then
+    # Hold on to the converted WAVs so a retry does not repeat the conversion.
+    # cdrdao refuses to start on a disc it cannot fully write, so many failures
+    # leave the disc untouched -- check before throwing it away.
+    KEEP=1
+    warn "if the disc reports 0 capacity after an aborted run, eject and reinsert it"
+    die "burn failed -- check the disc with: cdrdao disk-info --device $DEVICE; retry with: cdrdao write --device $DEVICE --speed $SPEED --eject $TOC"
 fi
 
 log "Done. Verify by reinserting the disc: it should show Track01.cda, Track02.cda, ..."

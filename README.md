@@ -19,7 +19,7 @@ downstream has to guess.
 
 - `bash`, `awk`, `dd` (standard on any Linux system)
 - [`ffmpeg`/`ffprobe`](https://ffmpeg.org/) for audio conversion
-- `cdrecord` or `wodim` for burning (`apt install wodim`)
+- `cdrdao` for burning (`apt install cdrdao`); not needed with `-n`
 
 ## Usage
 
@@ -55,6 +55,16 @@ Options:
   stereo), burns them disc-at-once as an audio CD, then removes the
   temporary WAVs.
 - Burns in DAO/SAO mode, so tracks are gapless and the disc is finalized.
+- Burns with `cdrdao` from a generated TOC file (`burn.toc`). Earlier versions
+  used `wodim`, which failed in several ways for audio: it locks all its
+  memory and runs out under a normal user's 8 MiB `RLIMIT_MEMLOCK`
+  ("Cannot open SCSI driver"); its `cuefile=` CD-TEXT path accepts only one
+  `FILE` per cue; and it wrongly reports some current drives as unable to
+  write disc-at-once.
+- If a burn fails, the WAVs and TOC are kept so a retry does not repeat the
+  conversion. cdrdao refuses to start on a disc it cannot write, so check the
+  disc with `cdrdao disk-info` before discarding it. If it reports 0
+  capacity after an aborted run, eject and reinsert it.
 - Data tracks (`MODE1`/`MODE2`) in a mixed-mode cue are skipped, not burned.
 - If the cue has `PERFORMER`/`TITLE`/`SONGWRITER`/`COMPOSER`/`ARRANGER`/
   `MESSAGE` lines (album- and/or track-level), or an album `CATALOG`
